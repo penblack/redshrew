@@ -1,15 +1,17 @@
 import type { NextConfig } from "next";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE; // e.g. https://api.redshrew.com
+// The RedShrew API (Flask) ships in this same Vercel project as a Python
+// Function at api/index.py. In production every /api/* request is rewritten
+// to it and Flask routes on the original path.
+// Local dev: run the Flask app on :5001 (see ../start-all.sh).
+const isDev = process.env.NODE_ENV === "development";
 
 const nextConfig: NextConfig = {
   async rewrites() {
     return [
       {
         source: "/api/:path*",
-        destination: API_BASE
-          ? `${API_BASE}/api/:path*`        // prod / preview on Vercel
-          : "http://127.0.0.1:5001/api/:path*", // local dev fallback
+        destination: isDev ? "http://127.0.0.1:5001/api/:path*" : "/api/",
       },
     ];
   },

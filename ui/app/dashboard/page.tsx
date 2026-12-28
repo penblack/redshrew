@@ -30,7 +30,7 @@ const CellC = Cell as unknown as AnyComponent;
 
 
 
-const API_BASE = process.env.NEXT_PUBLIC_REDSHREW_API_BASE || "https://api.redshrew.com/api";
+const API_BASE = process.env.NEXT_PUBLIC_REDSHREW_API_BASE || "/api";
 
 // ---- Types ----
 export type GeneratedKey = {
