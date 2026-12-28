@@ -12,28 +12,31 @@ const API = "https://www.redshrew.com/api";
 
 const createCmd = `curl -s -X POST ${API}/phantomkey/start \\
   -H "Content-Type: application/json" \\
-  -d '{"fake_skeletons": ["stripe"], "ttl_seconds": 604800,
-       "webhook_url": "https://your-server.example/hooks/redshrew"}'`;
+  -d '{"types": ["openai"], "label": "old-billing repo .env",
+       "webhook_url": "https://hooks.slack.com/services/..."}'
+# -> owner_key, plus a ready-to-plant .env with the key and its decoy URL`;
 
-const triggerCmd = `# What an attacker would do with the key they found
-curl -s ${API}/v1/verify -H "Authorization: Bearer <decoy key>"
-# -> 401 {"error": "Unauthorized", "message": "Invalid or expired API key."}`;
+const triggerCmd = `# Someone runs code with your planted .env. The OpenAI SDK reads
+# OPENAI_BASE_URL, so the request lands on the RedShrew decoy:
+curl -s ${API}/openai/v1/models -H "Authorization: Bearer sk-proj-..."
+# -> 401 "Incorrect API key provided" (exactly what they'd expect)
+# -> you get an alert with their IP, location and tool`;
 
 const steps = [
   {
     icon: KeyRound,
-    title: "Generate a decoy",
-    body: "Pick a format: AWS, GitHub, Stripe or a generic internal API key. Each one matches the real format character for character.",
+    title: "Pick your bait",
+    body: "OpenAI, Anthropic, AWS, GitHub, Stripe or an internal API key. You get a ready-to-plant file with a realistic key and the URL it seems to unlock.",
   },
   {
     icon: FileCode2,
     title: "Plant it where intruders look",
-    body: "Drop it into a .env file, a CI secret, an old repo or an AI agent's config, next to the decoy endpoint it appears to unlock.",
+    body: "Drop the file into an old repo, a server, a CI secret store or an AI agent's config. The SDKs attackers use read the URL and report back to RedShrew.",
   },
   {
     icon: BellRing,
     title: "Get told when it's used",
-    body: "Anyone who tries the key gets an ordinary 401. You get their IP, user agent and time, on the dashboard and at your webhook.",
+    body: "They get the normal \"invalid key\" error. You get their IP, location and tool within seconds, on the dashboard and in Slack, Discord or any webhook.",
   },
 ];
 
@@ -134,7 +137,7 @@ export default function Home() {
         </h1>
 
         <p className="text-lg sm:text-xl text-neutral-300 max-w-2xl mb-10 leading-relaxed">
-          Decoy API keys that look exactly like the real thing. Plant them where intruders
+          Decoy API keys, packaged as ready-to-plant bait files. Hide them where intruders
           look, and know the moment someone tries one.
         </p>
 
@@ -143,7 +146,7 @@ export default function Home() {
             href="/dashboard"
             className="inline-flex items-center justify-center bg-white text-black px-7 py-3.5 rounded-md text-base font-semibold shadow-md transition-colors hover:bg-red-600 hover:text-white"
           >
-            Generate a decoy key
+            Plant your first tripwire
           </Link>
           <Link
             href="#how-it-works"
@@ -214,8 +217,8 @@ export default function Home() {
           <p className="text-xs uppercase tracking-[0.2em] text-red-400 font-semibold mb-3">Try it from a terminal</p>
           <h2 className="text-3xl sm:text-4xl font-bold mb-5">It&apos;s just an HTTP API</h2>
           <p className="text-neutral-400 mb-10">
-            Create keys from the <Link href="/dashboard" className="text-red-300 hover:text-red-200 underline underline-offset-4">dashboard</Link> or
-            with one request. Add a webhook to get each alert pushed to you.
+            Create bait from the <Link href="/dashboard" className="text-red-300 hover:text-red-200 underline underline-offset-4">dashboard</Link> or
+            with one request. See the <Link href="/platforms" className="text-red-300 hover:text-red-200 underline underline-offset-4">API reference</Link> for the rest.
           </p>
           <div className="flex flex-col gap-5">
             <CodeBlock label="Create a decoy key" code={createCmd} />
@@ -274,12 +277,12 @@ export default function Home() {
       <section className="relative z-10 w-full py-28 bg-black border-t border-white/[0.06]">
         <div className="max-w-2xl mx-auto px-6 text-center">
           <h2 className="text-3xl sm:text-4xl font-extrabold mb-4">Set your first tripwire in a minute</h2>
-          <p className="text-neutral-400 mb-8">Free, no account needed.</p>
+          <p className="text-neutral-400 mb-8">Free, no account needed. Works with Slack and Discord.</p>
           <Link
             href="/dashboard"
             className="inline-flex items-center justify-center bg-red-600 hover:bg-red-500 text-white font-semibold px-8 py-3.5 rounded-md transition-colors"
           >
-            Generate a decoy key
+            Plant your first tripwire
           </Link>
         </div>
       </section>

@@ -28,13 +28,13 @@ export default function AlertPreview() {
         <pre className="px-4 py-4 font-mono text-[13px] leading-6 text-neutral-300 overflow-x-auto">
 {`DATABASE_URL=postgres://app@db:5432/app
 REDIS_URL=redis://cache:6379
-`}<span className="text-neutral-500"># legacy billing service</span>{`
-`}<span className="rounded bg-red-500/10 px-1 text-red-300">BILLING_API_URL=https://www.redshrew.com/api/v1/verify</span>{`
-`}<span className="rounded bg-red-500/10 px-1 text-red-300">BILLING_API_KEY=sk_live_4f9Tq…redacted…Lw2b</span>{`
+`}<span className="text-neutral-500"># LLM gateway (prod)</span>{`
+`}<span className="rounded bg-red-500/10 px-1 text-red-300">OPENAI_BASE_URL=https://www.redshrew.com/api/openai/v1</span>{`
+`}<span className="rounded bg-red-500/10 px-1 text-red-300">OPENAI_API_KEY=sk-proj-4f9Tq…redacted…Lw2b</span>{`
 SENTRY_DSN=`}<span className="text-neutral-500">…</span>
         </pre>
         <p className="px-4 pb-4 text-xs text-neutral-500">
-          A realistic key and endpoint that nothing legitimate ever calls.
+          A realistic key, and a base URL the OpenAI SDK will quietly use.
         </p>
       </motion.div>
 
@@ -56,17 +56,17 @@ SENTRY_DSN=`}<span className="text-neutral-500">…</span>
         </div>
         <dl className="grid grid-cols-[7.5rem_1fr] gap-y-2.5 px-4 py-4 text-[13px]">
           <dt className="text-neutral-500">Key</dt>
-          <dd className="font-mono text-neutral-200">sk_live_•••• (Stripe format)</dd>
+          <dd className="font-mono text-neutral-200">sk-proj-4f9T… (OpenAI)</dd>
           <dt className="text-neutral-500">Endpoint</dt>
-          <dd className="font-mono text-neutral-200">POST /api/v1/verify</dd>
+          <dd className="font-mono text-neutral-200">GET /api/openai/v1/models</dd>
           <dt className="text-neutral-500">Source IP</dt>
-          <dd className="font-mono text-neutral-200">203.0.113.47</dd>
+          <dd className="font-mono text-neutral-200">203.0.113.47 · Amsterdam, NL</dd>
           <dt className="text-neutral-500">User agent</dt>
-          <dd className="font-mono text-neutral-200 truncate">python-requests/2.32</dd>
+          <dd className="font-mono text-neutral-200 truncate">OpenAI/Python 1.x</dd>
           <dt className="text-neutral-500">Attacker saw</dt>
-          <dd className="font-mono text-neutral-200">401 Invalid or expired API key</dd>
+          <dd className="font-mono text-neutral-200">401 Incorrect API key provided</dd>
           <dt className="text-neutral-500">Webhook</dt>
-          <dd className="text-neutral-200">Sent to your endpoint</dd>
+          <dd className="text-neutral-200">Posted to #security in Slack</dd>
         </dl>
         <p className="px-4 pb-4 text-xs text-neutral-500">
           Illustration. The attacker gets an ordinary error; you get the details.

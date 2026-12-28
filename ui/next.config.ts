@@ -7,6 +7,8 @@ import type { NextConfig } from "next";
 const isDev = process.env.NODE_ENV === "development";
 
 const nextConfig: NextConfig = {
+  // Decoy API endpoints are called by SDKs that add trailing slashes; never redirect them.
+  skipTrailingSlashRedirect: true,
   async rewrites() {
     return [
       {

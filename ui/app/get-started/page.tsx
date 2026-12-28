@@ -8,30 +8,31 @@ export const metadata = {
 
 const steps = [
   {
-    title: "Generate a decoy key",
+    title: "Pick your bait",
     body: (
       <>
-        Open the <Link href="/dashboard" className="text-red-300 underline underline-offset-4 hover:text-red-200">PhantomKey dashboard</Link>,
-        pick a format (AWS, GitHub, Stripe or a generic internal API key), and add an optional webhook URL for alerts.
+        Open the <Link href="/dashboard" className="text-red-300 underline underline-offset-4 hover:text-red-200">PhantomKey dashboard</Link> and
+        choose OpenAI, Anthropic, AWS, GitHub, Stripe or an internal API key. Add a note on where you&apos;ll plant it, and a Slack,
+        Discord or other webhook if you want alerts pushed to you.
       </>
     ),
   },
   {
-    title: "Plant it with its decoy endpoint",
+    title: "Plant the whole file",
     body: (
       <>
-        Put the key somewhere an intruder would look, such as a <code className="text-neutral-200">.env</code> file,
-        a CI secret or an agent config, next to <code className="text-neutral-200">https://www.redshrew.com/api/v1/verify</code> as
-        the URL it appears to unlock.
+        Copy or download the file it gives you, such as a <code className="text-neutral-200">.env</code> or an AWS profile, and put it
+        where an intruder would look: an old repo, a server, CI secrets or an AI agent&apos;s config. Keep the URL line with the key:
+        that is what sends the key back to RedShrew.
       </>
     ),
   },
   {
-    title: "Watch for the alert",
+    title: "Send a test alert",
     body: (
       <>
-        Anyone who tries the key gets a normal 401. The attempt shows on the dashboard with IP, user agent and time,
-        and is posted to your webhook if you set one.
+        Press <strong className="text-neutral-200">Send a test alert</strong> to see what an alert looks like and check your webhook. From then
+        on, anyone who uses the key gets the normal &quot;invalid key&quot; error, and you get their IP, location and tool.
       </>
     ),
   },
@@ -70,8 +71,8 @@ export default function GetStartedPage() {
           <Link href="/dashboard" className="bg-red-600 hover:bg-red-500 px-7 py-3 rounded-md font-semibold transition-colors">
             Open the dashboard
           </Link>
-          <Link href="/platforms" className="border border-white/25 hover:border-red-500 px-7 py-3 rounded-md font-semibold transition-colors">
-            Use the API
+          <Link href="/docs" className="border border-white/25 hover:border-red-500 px-7 py-3 rounded-md font-semibold transition-colors">
+            Read the guide
           </Link>
         </div>
       </section>

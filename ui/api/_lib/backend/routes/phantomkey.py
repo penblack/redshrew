@@ -1,588 +1,484 @@
-# backend/routes/phantomkey.py
-from flask import Blueprint, request, jsonify, current_app, send_file
-from collections import deque
-from datetime import datetime
-import os
-import hmac
-import hashlib
-import time
-import json
-import uuid
-import base64
-import io
-import requests
+"""
+PhantomKey HTTP API.
 
-from redis.exceptions import RedisError
-from backend.services.phantomkey import generate_fake_skeletons
+Owner endpoints (need the owner key returned when keys are created, sent as
+the X-RedShrew-Owner header or ?owner_key=):
+  POST   /api/phantomkey/start           create decoy keys + bait (owner key optional)
+  GET    /api/phantomkey/keys            list your keys
+  DELETE /api/phantomkey/keys/<id>       retire a key
+  GET    /api/phantomkey/status/<id>     one key's status
+  GET    /api/phantomkey/logs            your alerts
+  POST   /api/phantomkey/test/<id>       send yourself a test alert (and webhook)
+
+Decoy endpoints (what planted bait points at; every one logs and answers with
+the error the real service would give):
+  /api/v1/verify, /api/phantomkey/track   generic 401
+  /api/svc/...                            internal-API style 401
+  /api/openai/...                         OpenAI style 401
+  /api/anthropic/...                      Anthropic style 401
+  /api/aws/...                            AWS style 403 (reads SigV4 credential)
+  /api/gh/...                             GitHub style 401
+  /api/stripe/...                         Stripe style 401 (reads basic auth)
+"""
+from __future__ import annotations
+
+import base64
+import os
+import re
+import secrets
+import time
+import uuid
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from urllib.parse import unquote, urlparse
+
+from flask import Blueprint, Response, jsonify, request
+
+from backend.services.notify import WebhookError, send_alert, validate_webhook_url
+from backend.services.phantomkey import (
+    BAIT_TYPES,
+    build_bait,
+    generate_token,
+    mask,
+    normalize_type,
+)
+from backend.services.pk_store import MAX_KEYS_PER_OWNER, owner_hash, store
 
 phantomkey_bp = Blueprint("phantomkey", __name__)
 
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "https://www.redshrew.com").rstrip("/")
+DEFAULT_TTL = 90 * 24 * 3600
+MAX_TTL = 365 * 24 * 3600
+MAX_PER_REQUEST = 6
 
-# --------------------------------------------------------------------------------------
-# App-scoped in-memory stores (used as Redis fallback)
-# --------------------------------------------------------------------------------------
-@phantomkey_bp.before_app_request
-def _ensure_tracking_store():
-    if not hasattr(current_app, "phantomkey_tracking"):
-        current_app.phantomkey_tracking = {}       # tracking_id -> entry dict
-    if not hasattr(current_app, "phantomkey_events"):
-        current_app.phantomkey_events = deque(maxlen=500)
-    if not hasattr(current_app, "phantomkey_tokens"):
-        current_app.phantomkey_tokens = {}         # token -> tracking_id (reverse index)
+BEACON_NOTE = (
+    "Beta: keys and alerts are kept in memory and are lost if the service restarts. "
+    "Recreate your bait if your keys disappear."
+)
 
 
-# --------------------------------------------------------------------------------------
-# Outbound webhook signing
-# --------------------------------------------------------------------------------------
-WEBHOOK_SECRET = os.environ.get("PHANTOMKEY_WEBHOOK_SECRET", "")
+def _now() -> int:
+    return int(time.time())
 
-def _sign(body: bytes) -> str:
-    if not WEBHOOK_SECRET:
-        return ""
-    mac = hmac.new(WEBHOOK_SECRET.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return f"sha256={mac}"
+
+def _iso(ts: int | None) -> str | None:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if ts else None
 
 
 # --------------------------------------------------------------------------------------
-# Masked/"native-looking" beacon (optional advanced feature)
+# Small per-IP rate limit for key creation (memory, best effort)
 # --------------------------------------------------------------------------------------
-MASKED_COLLECTOR_BASE = os.getenv("MASKED_COLLECTOR_BASE", "").rstrip("/")
-MASKED_RID_SECRET = os.getenv("MASKED_RID_SECRET", "")
-
-def _issue_rid(tracking_id: str, ttl_seconds: int | None) -> str:
-    now = int(time.time())
-    exp = (now + int(ttl_seconds)) if ttl_seconds and ttl_seconds > 0 else None
-    payload = {"tid": tracking_id, "iat": now, "exp": exp}
-    body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    mac = hmac.new(MASKED_RID_SECRET.encode("utf-8"), body, hashlib.sha256).digest() if MASKED_RID_SECRET else b""
-    p1 = base64.urlsafe_b64encode(body).rstrip(b"=").decode("ascii")
-    if mac:
-        p2 = base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
-        return f"{p1}.{p2}"
-    return p1
+_create_hits: dict[str, deque] = defaultdict(lambda: deque(maxlen=60))
+CREATE_LIMIT = 30        # keys
+CREATE_WINDOW = 600      # seconds
 
 
-# --------------------------------------------------------------------------------------
-# Redis helpers with graceful in-memory fallback
-# --------------------------------------------------------------------------------------
-def _pk_key(tracking_id: str) -> str:
-    return f"pk:{tracking_id}"
-
-def _tok_key(token: str) -> str:
-    return f"pktok:{token}"
-
-EVENTS_KEY = "pkevents"
-EVENTS_MAX = 2000
-
-def _r():
-    return current_app.config.get("r")
-
-def _disable_redis(e: Exception):
-    print(f"[redis] disabling redis client due to error: {e!r}")
-    current_app.config["r"] = None
+def _client_ip() -> str | None:
+    fwd = request.headers.get("X-Forwarded-For", "")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.headers.get("X-Real-Ip") or request.remote_addr
 
 
-# --- tracking entry (by tracking_id) ---
-
-def _save_pk(tracking_id: str, data: dict, ttl_seconds: int | None):
-    r = _r()
-    if not r:
-        current_app.phantomkey_tracking[tracking_id] = data
-        return
-    try:
-        mapping = {
-            "used":        int(data.get("used", 0)),
-            "max_uses":    int(data.get("max_uses", 1)),
-            "expires_at":  int(data.get("expires_at", 0)) if data.get("expires_at") else 0,
-            "skeleton":    json.dumps(data.get("skeleton", {})),
-            "webhook_url": data.get("webhook_url") or "",
-        }
-        r.hset(_pk_key(tracking_id), mapping=mapping)
-        if ttl_seconds and ttl_seconds > 0:
-            r.expire(_pk_key(tracking_id), ttl_seconds)
-    except RedisError as e:
-        _disable_redis(e)
-        current_app.phantomkey_tracking[tracking_id] = data
-
-def _get_pk(tracking_id: str) -> dict | None:
-    r = _r()
-    if not r:
-        return current_app.phantomkey_tracking.get(tracking_id)
-    try:
-        h = r.hgetall(_pk_key(tracking_id))
-        if not h:
-            return None
-        return {
-            "used":        int(h.get("used", 0)),
-            "max_uses":    int(h.get("max_uses", 1)),
-            "expires_at":  int(h.get("expires_at", 0)) or None,
-            "skeleton":    json.loads(h.get("skeleton") or "{}"),
-            "webhook_url": h.get("webhook_url") or "",
-        }
-    except RedisError as e:
-        _disable_redis(e)
-        return current_app.phantomkey_tracking.get(tracking_id)
-
-def _incr_used(tracking_id: str) -> int:
-    r = _r()
-    if not r:
-        d = current_app.phantomkey_tracking.get(tracking_id)
-        if not d:
-            return 0
-        d["used"] = int(d.get("used", 0)) + 1
-        return d["used"]
-    try:
-        return int(r.hincrby(_pk_key(tracking_id), "used", 1))
-    except RedisError as e:
-        _disable_redis(e)
-        d = current_app.phantomkey_tracking.get(tracking_id)
-        if not d:
-            return 0
-        d["used"] = int(d.get("used", 0)) + 1
-        return d["used"]
-
-
-# --- token → tracking_id reverse index ---
-
-def _save_token_mapping(token: str, tracking_id: str, ttl_seconds: int | None):
-    """Store the reverse mapping so /v1/verify can look up a token instantly."""
-    r = _r()
-    if not r:
-        current_app.phantomkey_tokens[token] = tracking_id
-        return
-    try:
-        r.set(_tok_key(token), tracking_id)
-        if ttl_seconds and ttl_seconds > 0:
-            r.expire(_tok_key(token), ttl_seconds)
-    except RedisError as e:
-        _disable_redis(e)
-        current_app.phantomkey_tokens[token] = tracking_id
-
-def _lookup_token(token: str) -> str | None:
-    """Return the tracking_id for a token, or None if not found."""
-    r = _r()
-    if not r:
-        return current_app.phantomkey_tokens.get(token)
-    try:
-        return r.get(_tok_key(token))
-    except RedisError as e:
-        _disable_redis(e)
-        return current_app.phantomkey_tokens.get(token)
-
-
-# --- event log ---
-
-def _append_event(evt: dict):
-    r = _r()
-    if not r:
-        try:
-            current_app.phantomkey_events.append(evt)
-        except Exception:
-            pass
-        return
-    try:
-        r.lpush(EVENTS_KEY, json.dumps(evt))
-        r.ltrim(EVENTS_KEY, 0, EVENTS_MAX - 1)
-    except RedisError as e:
-        _disable_redis(e)
-        try:
-            current_app.phantomkey_events.append(evt)
-        except Exception:
-            pass
-
-def _get_events(limit: int = 200) -> list[dict]:
-    r = _r()
-    if not r:
-        return list(current_app.phantomkey_events)[-limit:]
-    try:
-        raw = r.lrange(EVENTS_KEY, 0, max(0, limit - 1))
-        out: list[dict] = []
-        for s in raw:
-            try:
-                out.append(json.loads(s))
-            except Exception:
-                pass
-        return out
-    except RedisError as e:
-        _disable_redis(e)
-        return list(current_app.phantomkey_events)[-limit:]
+def _rate_limited(n: int) -> bool:
+    ip = _client_ip() or "?"
+    q = _create_hits[ip]
+    now = time.time()
+    while q and now - q[0] > CREATE_WINDOW:
+        q.popleft()
+    if len(q) + n > CREATE_LIMIT:
+        return True
+    for _ in range(n):
+        q.append(now)
+    return False
 
 
 # --------------------------------------------------------------------------------------
-# Auth attempt logging (shared by /v1/verify and the legacy /track endpoint)
+# Owner auth
 # --------------------------------------------------------------------------------------
-def _extract_token() -> str | None:
-    """Pull a bearer/token credential out of the current request."""
-    auth = request.headers.get("Authorization", "")
-    if auth.lower().startswith("bearer "):
-        return auth[7:].strip()
-    if auth.lower().startswith("token "):
-        return auth[6:].strip()
-    # Fallback: query param or JSON body (covers SDK and curl -d patterns)
-    return request.args.get("api_key") or (request.get_json(silent=True) or {}).get("api_key")
+_OWNER_RE = re.compile(r"^rsow_[A-Za-z0-9_-]{24,64}$")
 
 
-def _record_auth_hit(token: str, tracking_id: str):
-    """
-    Log a canary trigger with full forensic context and fire the webhook.
-    Called whenever a PhantomKey token is used against the auth endpoint.
-    """
-    entry = _get_pk(tracking_id)
-    now = int(time.time())
+def _owner_from_request() -> str | None:
+    key = request.headers.get("X-RedShrew-Owner") or request.args.get("owner_key")
+    if not key:
+        body = request.get_json(silent=True) or {}
+        key = body.get("owner_key") if isinstance(body, dict) else None
+    if isinstance(key, str) and _OWNER_RE.match(key.strip()):
+        return key.strip()
+    return None
 
-    try:
-        ip = request.headers.get("X-Forwarded-For", request.remote_addr)
-        if isinstance(ip, str) and "," in ip:
-            ip = ip.split(",")[0].strip()
-    except Exception:
-        ip = None
 
-    ua = request.headers.get("User-Agent", "")
+def _require_owner():
+    key = _owner_from_request()
+    if not key:
+        return None, (jsonify({"error": "owner_key required",
+                               "message": "Send the owner key from key creation as the X-RedShrew-Owner header."}), 401)
+    return owner_hash(key), None
 
-    # Redact the actual token value — only keep the prefix for correlation
-    redacted = (token[:8] + "***") if len(token) > 8 else "***"
 
-    # Capture a small set of forensically useful headers (no full auth header)
-    captured_headers = {}
-    for h in ("Referer", "Origin", "X-Real-Ip", "CF-Connecting-IP", "CF-Ray"):
-        v = request.headers.get(h)
-        if v:
-            captured_headers[h] = v
-
-    new_used = _incr_used(tracking_id)
-
-    evt = {
-        "event":         "phantomkey.auth_attempt",
-        "tracking_id":   tracking_id,
-        "token_prefix":  redacted,
-        "skeleton":      (entry or {}).get("skeleton", {}),
-        "used":          new_used,
-        "ts":            now,
-        "ip":            ip,
-        "user_agent":    ua,
-        "headers":       captured_headers,
+def _public_key(rec: dict, include_bait: bool = False) -> dict:
+    out = {
+        "tracking_id": rec["tracking_id"],
+        "type": rec["type"],
+        "type_label": BAIT_TYPES[rec["type"]]["label"],
+        "label": rec.get("label") or "",
+        "token": rec["token"],
+        "token_prefix": mask(rec["token"]),
+        "created_at": _iso(rec.get("created_at")),
+        "expires_at": rec.get("expires_at"),
+        "alerts": int(rec.get("alerts", 0)),
+        "last_alert_at": _iso(rec.get("last_alert_at")),
+        "has_webhook": bool(rec.get("webhook_url")),
+        "decoy_url": rec.get("decoy_url"),
     }
-    _append_event(evt)
-    print(f"[PHANTOMKEY] auth attempt on {redacted} (tracking_id={tracking_id}, ip={ip})")
-
-    webhook_url = (entry or {}).get("webhook_url")
-    if webhook_url:
-        payload = {
-            "event":        "phantomkey.auth_attempt",
-            "tracking_id":  tracking_id,
-            "token_prefix": redacted,
-            "ts":           now,
-            "ip":           ip,
-            "user_agent":   ua,
-        }
-        body = json.dumps(payload).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
-        sig = _sign(body)
-        if sig:
-            headers["X-RedShrew-Signature"] = sig
-        try:
-            requests.post(webhook_url, data=body, headers=headers, timeout=5)
-        except Exception as e:
-            print(f"[PHANTOMKEY] Webhook notification failed: {e}")
+    if include_bait:
+        out["bait"] = build_bait(rec["type"], rec["creds"], rec["base_url"], rec.get("label") or "")
+    return out
 
 
 # --------------------------------------------------------------------------------------
-# Public-facing deception endpoints
-# Both paths return a convincing 401 while silently recording the canary hit.
-# /api/v1/verify  — looks like a standard token-check endpoint
-# /api/phantomkey/track — direct hit (attacker may probe this path too)
+# Create keys
 # --------------------------------------------------------------------------------------
-def _handle_canary_request():
-    """Shared logic for all deception endpoints."""
-    token = _extract_token()
-    if token:
-        tracking_id = _lookup_token(token)
-        if tracking_id:
-            _record_auth_hit(token, tracking_id)
-    return jsonify({
-        "error":      "Unauthorized",
-        "message":    "Invalid or expired API key.",
-        "request_id": str(uuid.uuid4()),
-    }), 401
+def _clean_base_url(raw) -> str | None:
+    if not raw:
+        return PUBLIC_BASE_URL
+    if not isinstance(raw, str) or len(raw) > 200:
+        return None
+    p = urlparse(raw.strip())
+    if p.scheme != "https" or not p.hostname or p.username or p.password or p.query or p.fragment:
+        return None
+    return f"https://{p.netloc}{p.path.rstrip('/')}"
 
 
-@phantomkey_bp.route("/v1/verify", methods=["GET", "POST", "HEAD"])
-def verify_token():
-    """
-    Looks like a standard API key verification endpoint to an attacker.
-
-    When a PhantomKey token is presented here (via Authorization: Bearer <token>
-    or ?api_key=<token>), we silently log the attempt with full forensic context
-    and fire the configured webhook — then return a convincing 401 that is
-    identical to what any API service returns for an invalid key.
-
-    The attacker learns nothing useful. The defender is immediately alerted.
-
-    Detection layers (from earliest to latest):
-      1. DNS canary (future): resolving <token>.dns.redshrew.com fires an alert
-         before any TCP connection — same technique as Canarytokens.org subdomains
-         and Thinkst Canary hardware. Requires operating an authoritative DNS server.
-      2. HTTP canary (this endpoint): the auth attempt is logged with IP, User-Agent,
-         and request headers the moment the 401 is requested.
-    """
-    return _handle_canary_request()
-
-
-@phantomkey_bp.route("/phantomkey/track", methods=["GET", "POST", "HEAD"])
-def track_canary():
-    """
-    Catch direct hits to the track path without a tracking_id.
-    Returns the same 401 as /v1/verify and logs the token if known.
-    """
-    return _handle_canary_request()
-
-
-# --------------------------------------------------------------------------------------
-# Key generation
-# --------------------------------------------------------------------------------------
 @phantomkey_bp.route("/phantomkey/start", methods=["POST"])
-def start_phantomkey():
-    """
-    Create one or more PhantomKey tokens.
-
-    Request body:
-    {
-      "fake_skeletons": ["aws", "github", "ssh"] | [{"type": "aws"}, ...],
-      "webhook_url":    "https://example.com/hook",
-      "ttl_seconds":    86400,
-      "max_uses":       1
-    }
-
-    Response returns clean token strings only. The canary_url (internal
-    tracking endpoint) is intentionally omitted — surfacing it to the caller
-    would identify the credential as a honeypot.
-    """
+@phantomkey_bp.route("/phantomkey/keys", methods=["POST"])
+def create_keys():
     cfg = request.get_json(silent=True) or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
 
-    raw_types = cfg.get("fake_skeletons", [])
-    skeleton_types = [
-        t if isinstance(t, str) else (t.get("type") if isinstance(t, dict) else None)
-        for t in raw_types
-    ]
-    skeleton_types = [t for t in skeleton_types if t]
+    raw_types = cfg.get("types", cfg.get("fake_skeletons", ["openai"]))
+    if isinstance(raw_types, str):
+        raw_types = [t for t in raw_types.split(",") if t.strip()]
+    types = []
+    for t in raw_types if isinstance(raw_types, list) else []:
+        t = t.get("type") if isinstance(t, dict) else t
+        nt = normalize_type(t)
+        if nt:
+            types.append(nt)
+    if not types:
+        return jsonify({"error": "no valid types",
+                        "valid_types": sorted(BAIT_TYPES) + ["ssh (alias of internal)"]}), 400
+    if len(types) > MAX_PER_REQUEST:
+        return jsonify({"error": f"at most {MAX_PER_REQUEST} keys per request"}), 400
 
-    webhook_url  = cfg.get("webhook_url")
-    ttl_seconds  = int(cfg.get("ttl_seconds", 24 * 3600))
-    max_uses     = max(1, int(cfg.get("max_uses", 1)))
+    label = str(cfg.get("label") or "").strip()[:80]
+    label = re.sub(r"[\r\n]+", " ", label)
 
-    generated = generate_fake_skeletons(skeleton_types, webhook_url=None)
-
-    now        = int(time.time())
-    expires_at = now + ttl_seconds if ttl_seconds > 0 else None
-
-    public_keys = []
-    for skeleton in generated:
-        tracking_id = str(uuid.uuid4())
-        token       = skeleton["token"]
-
-        # Augment the internal skeleton with operator-only fields
-        skeleton["tracking_bit"] = tracking_id
-        skeleton["canary_url"]   = f"/api/phantomkey/track/{tracking_id}"  # internal only
-        skeleton["created_at"]   = datetime.utcfromtimestamp(now).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-        # Optional masked beacon
-        if MASKED_COLLECTOR_BASE:
-            rid = _issue_rid(tracking_id, ttl_seconds)
-            skeleton["masked_url"] = f"{MASKED_COLLECTOR_BASE}/api/pixel.gif?rid={rid}"
-
-        # Persist tracking entry
-        _save_pk(
-            tracking_id,
-            {
-                "used":        0,
-                "max_uses":    max_uses,
-                "expires_at":  expires_at,
-                "skeleton":    skeleton,
-                "webhook_url": webhook_url,
-            },
-            ttl_seconds=ttl_seconds if ttl_seconds > 0 else None,
-        )
-
-        # Persist token → tracking_id reverse index
-        _save_token_mapping(token, tracking_id, ttl_seconds if ttl_seconds > 0 else None)
-
-        # Public response — no canary_url, no tracking internals beyond tracking_id
-        public_keys.append({
-            "type":        skeleton["type"],
-            "token":       token,
-            "tracking_id": tracking_id,
-            "created_at":  skeleton["created_at"],
-            "expires_at":  expires_at,
-            "max_uses":    max_uses,
-            "used":        0,
-        })
-
-    return jsonify({"status": "PhantomKey started", "generated": public_keys}), 200
-
-
-# --------------------------------------------------------------------------------------
-# Operator endpoints (not shown to end-users; dashboard/internal use only)
-# --------------------------------------------------------------------------------------
-@phantomkey_bp.route("/phantomkey/track/<tracking_id>", methods=["GET", "POST"])
-def track_phantomkey(tracking_id):
-    """Legacy direct-hit endpoint for the internal tracking URL."""
-    entry = _get_pk(tracking_id)
-    if not entry:
-        return jsonify({"status": "not found"}), 404
-
-    now        = int(time.time())
-    expires_at = entry.get("expires_at")
-    if expires_at and now > expires_at:
-        return jsonify({"status": "expired"}), 410
-
-    used     = int(entry.get("used", 0))
-    max_uses = int(entry.get("max_uses", 1))
-    if used >= max_uses:
-        return jsonify({"status": "consumed"}), 409
-
-    new_used = _incr_used(tracking_id)
+    webhook_url = cfg.get("webhook_url") or None
+    if webhook_url:
+        try:
+            webhook_url = validate_webhook_url(webhook_url)
+        except WebhookError as e:
+            return jsonify({"error": "invalid webhook_url", "message": str(e)}), 400
 
     try:
-        ip = request.headers.get("X-Forwarded-For", request.remote_addr)
-        if isinstance(ip, str) and "," in ip:
-            ip = ip.split(",")[0].strip()
-    except Exception:
-        ip = None
+        ttl = int(cfg.get("ttl_seconds") or DEFAULT_TTL)
+    except (TypeError, ValueError):
+        ttl = DEFAULT_TTL
+    ttl = max(3600, min(ttl, MAX_TTL))
 
-    evt = {
-        "event":       "phantomkey.bit_triggered",
-        "tracking_id": tracking_id,
-        "skeleton":    entry.get("skeleton", {}),
-        "used":        new_used,
-        "max_uses":    max_uses,
-        "ts":          now,
-        "ip":          ip,
-        "user_agent":  request.headers.get("User-Agent", ""),
-        "created_at":  entry.get("skeleton", {}).get("created_at"),
-    }
-    _append_event(evt)
+    base_url = _clean_base_url(cfg.get("decoy_base_url"))
+    if not base_url:
+        return jsonify({"error": "invalid decoy_base_url", "message": "Use an https URL with no query string."}), 400
 
-    webhook_url = entry.get("webhook_url")
-    if webhook_url:
-        payload = {
-            "event":       "phantomkey.bit_triggered",
-            "tracking_id": tracking_id,
-            "skeleton":    entry.get("skeleton", {}),
-            "used":        new_used,
-            "max_uses":    max_uses,
-            "ts":          now,
-            "created_at":  entry.get("skeleton", {}).get("created_at"),
+    owner_key = _owner_from_request() or ("rsow_" + secrets.token_urlsafe(24))
+    oh = owner_hash(owner_key)
+    if len(store.owner_keys(oh)) + len(types) > MAX_KEYS_PER_OWNER:
+        return jsonify({"error": f"limit of {MAX_KEYS_PER_OWNER} active keys per owner key"}), 400
+    if _rate_limited(len(types)):
+        return jsonify({"error": "too many keys created from this address; try again in a few minutes"}), 429
+
+    now = _now()
+    keys = []
+    for kind in types:
+        creds = generate_token(kind)
+        tid = str(uuid.uuid4())
+        rec = {
+            "tracking_id": tid,
+            "owner": oh,
+            "type": kind,
+            "token": creds["token"],
+            "creds": creds,
+            "label": label,
+            "webhook_url": webhook_url,
+            "base_url": base_url,
+            "decoy_url": base_url + BAIT_TYPES[kind]["path"],
+            "created_at": now,
+            "expires_at": now + ttl,
+            "alerts": 0,
+            "last_alert_at": None,
         }
-        body = json.dumps(payload).encode("utf-8")
-        hdrs = {"Content-Type": "application/json"}
-        sig  = _sign(body)
-        if sig:
-            hdrs["X-RedShrew-Signature"] = sig
-        try:
-            requests.post(webhook_url, data=body, headers=hdrs, timeout=5)
-        except Exception as e:
-            print(f"[PHANTOMKEY] Webhook notification failed: {e}")
+        store.save_key(rec)
+        keys.append(_public_key(rec, include_bait=True))
 
-    print(f"[PHANTOMKEY] bit {tracking_id} triggered (use {new_used}/{max_uses})")
     return jsonify({
-        "status":       "bit triggered",
-        "tracking_id":  tracking_id,
-        "used":         new_used,
-        "max_uses":     max_uses,
-    }), 200
+        "status": "ok",
+        "owner_key": owner_key,
+        "keys": keys,
+        # Back-compat with the old response shape
+        "generated": [
+            {"type": k["type"], "token": k["token"], "tracking_id": k["tracking_id"],
+             "created_at": k["created_at"], "expires_at": k["expires_at"], "used": 0}
+            for k in keys
+        ],
+        "persistent": store.persistent,
+        "note": None if store.persistent else BEACON_NOTE,
+    }), 201
+
+
+# --------------------------------------------------------------------------------------
+# Owner views
+# --------------------------------------------------------------------------------------
+@phantomkey_bp.route("/phantomkey/keys", methods=["GET"])
+def list_keys():
+    oh, err = _require_owner()
+    if err:
+        return err
+    keys = sorted(store.owner_keys(oh), key=lambda r: r.get("created_at", 0), reverse=True)
+    include_bait = request.args.get("bait") == "1"
+    return jsonify({"keys": [_public_key(r, include_bait) for r in keys],
+                    "persistent": store.persistent, "note": None if store.persistent else BEACON_NOTE})
+
+
+@phantomkey_bp.route("/phantomkey/keys/<tracking_id>", methods=["DELETE"])
+def retire_key(tracking_id):
+    oh, err = _require_owner()
+    if err:
+        return err
+    rec = store.get_key(tracking_id)
+    if not rec or rec.get("owner") != oh:
+        return jsonify({"error": "not found"}), 404
+    store.delete_key(tracking_id)
+    return jsonify({"status": "retired", "tracking_id": tracking_id})
 
 
 @phantomkey_bp.route("/phantomkey/status/<tracking_id>", methods=["GET"])
-def phantom_status(tracking_id):
-    entry = _get_pk(tracking_id)
-    if not entry:
-        return jsonify({"status": "not found"}), 404
-
-    now        = int(time.time())
-    expires_at = entry.get("expires_at")
-    ttl_left   = max(0, (expires_at - now)) if expires_at else None
-    remaining  = max(0, int(entry.get("max_uses", 1)) - int(entry.get("used", 0)))
-
-    return jsonify({
-        "status":           "ok",
-        "tracking_id":      tracking_id,
-        "used":             int(entry.get("used", 0)),
-        "max_uses":         int(entry.get("max_uses", 1)),
-        "expires_at":       expires_at,
-        "ttl_seconds_left": ttl_left,
-        "remaining_uses":   remaining,
-        # skeleton returned here for operator tooling; never shown in user-facing UI
-        "skeleton":         entry.get("skeleton", {}),
-    }), 200
+def key_status(tracking_id):
+    oh, err = _require_owner()
+    if err:
+        return err
+    rec = store.get_key(tracking_id)
+    if not rec or rec.get("owner") != oh:
+        return jsonify({"error": "not found"}), 404
+    return jsonify({"status": "ok", **_public_key(rec)})
 
 
 @phantomkey_bp.route("/phantomkey/logs", methods=["GET"])
-def phantom_logs():
+def owner_logs():
+    oh, err = _require_owner()
+    if err:
+        return err
     try:
-        limit = int(request.args.get("limit", 200))
-    except Exception:
-        limit = 200
-    events = _get_events(limit)
-    return jsonify({"events": events, "count": len(events)}), 200
+        limit = max(1, min(int(request.args.get("limit", 100)), 300))
+    except ValueError:
+        limit = 100
+    events = store.owner_events(oh, limit)
+    return jsonify({"events": events, "count": len(events)})
+
+
+@phantomkey_bp.route("/phantomkey/test/<tracking_id>", methods=["POST"])
+def test_alert(tracking_id):
+    oh, err = _require_owner()
+    if err:
+        return err
+    rec = store.get_key(tracking_id)
+    if not rec or rec.get("owner") != oh:
+        return jsonify({"error": "not found"}), 404
+    evt = _record_hit(rec, test=True)
+    return jsonify({"status": "ok", "event": evt})
 
 
 # --------------------------------------------------------------------------------------
-# Masked pixel beacon
+# Hit recording
 # --------------------------------------------------------------------------------------
-_GIF_1PX = (
-    b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!"
-    b"\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01"
-    b"\x00\x00\x02\x02D\x01\x00;"
-)
-
-def _parse_rid(rid: str) -> dict | None:
-    if not rid:
-        return None
-    try:
-        if "." in rid and MASKED_RID_SECRET:
-            p1, p2 = rid.split(".", 1)
-            body = base64.urlsafe_b64decode(p1 + "===")
-            mac  = base64.urlsafe_b64decode(p2 + "===")
-            expect = hmac.new(MASKED_RID_SECRET.encode("utf-8"), body, hashlib.sha256).digest()
-            if not hmac.compare_digest(mac, expect):
-                return None
-        else:
-            body = base64.urlsafe_b64decode(rid + "===")
-        payload = json.loads(body.decode("utf-8"))
-        if payload.get("exp") and int(time.time()) > int(payload["exp"]):
-            return None
-        return payload
-    except Exception:
-        return None
+_CAPTURE_HEADERS = ("Referer", "Origin", "Accept-Language", "CF-Connecting-IP", "X-Real-Ip")
 
 
-@phantomkey_bp.route("/pixel.gif", methods=["GET"])
-def pixel():
-    rid     = request.args.get("rid", "")
-    payload = _parse_rid(rid)
-    if not payload:
-        return send_file(io.BytesIO(_GIF_1PX), mimetype="image/gif")
+def _record_hit(rec: dict, test: bool = False) -> dict:
+    now = _now()
+    rec["alerts"] = int(rec.get("alerts", 0)) + 1
+    rec["last_alert_at"] = now
+    store.update_key(rec)
 
-    tid   = payload.get("tid")
-    entry = _get_pk(tid) if tid else None
-
-    try:
-        ip = request.headers.get("X-Forwarded-For", request.remote_addr)
-        if isinstance(ip, str) and "," in ip:
-            ip = ip.split(",")[0].strip()
-    except Exception:
-        ip = None
-
+    country = request.headers.get("X-Vercel-IP-Country")
+    city = request.headers.get("X-Vercel-IP-City")
     evt = {
-        "event":       "phantomkey.masked_hit",
-        "tracking_id": tid,
-        "skeleton":    (entry or {}).get("skeleton", {}),
-        "ts":          int(time.time()),
-        "ip":          ip,
-        "user_agent":  request.headers.get("User-Agent", ""),
-        "rid_iat":     payload.get("iat"),
-        "rid_exp":     payload.get("exp"),
+        "id": uuid.uuid4().hex[:12],
+        "ts": now,
+        "time": _iso(now),
+        "test": test,
+        "tracking_id": rec["tracking_id"],
+        "type": rec["type"],
+        "type_label": BAIT_TYPES[rec["type"]]["label"],
+        "label": rec.get("label") or "",
+        "token_prefix": mask(rec["token"]),
+        "ip": _client_ip(),
+        "country": country,
+        "city": unquote(city) if city else None,
+        "user_agent": (request.headers.get("User-Agent") or "")[:300],
+        "method": "TEST" if test else request.method,
+        "path": request.path if not test else (rec.get("decoy_url") or ""),
+        "headers": {h: request.headers[h][:200] for h in _CAPTURE_HEADERS if h in request.headers},
+        "webhook": None,
     }
-    _append_event(evt)
+    if rec.get("webhook_url"):
+        evt["webhook"] = send_alert(rec["webhook_url"], evt)
+    store.add_event(rec["owner"], evt)
+    print(f"[PHANTOMKEY] {'test ' if test else ''}hit on {evt['token_prefix']} "
+          f"(tracking_id={rec['tracking_id']}, ip={evt['ip']}, webhook={evt['webhook']})")
+    return evt
 
-    return send_file(io.BytesIO(_GIF_1PX), mimetype="image/gif")
+
+# --------------------------------------------------------------------------------------
+# Credential extraction from whatever the caller sent
+# --------------------------------------------------------------------------------------
+_TOKEN_PATTERNS = [
+    re.compile(r"sk-proj-[A-Za-z0-9_-]{100,}"),
+    re.compile(r"sk-ant-api03-[A-Za-z0-9_-]{90,}"),
+    re.compile(r"AKIA[A-Z0-9]{16}"),
+    re.compile(r"ghp_[A-Za-z0-9]{36}"),
+    re.compile(r"sk_live_51[A-Za-z0-9]{96}"),
+    re.compile(r"api_live_[A-Za-z0-9]{32}"),
+    re.compile(r"pk_live_[A-Za-z0-9]{32}"),   # keys from the old generator format
+]
+_SIGV4 = re.compile(r"Credential=([A-Z0-9]{16,128})/")
+_PARAM_NAMES = ("api_key", "apikey", "key", "token", "access_token", "auth", "X-Amz-Credential")
+
+
+def _candidates() -> list[str]:
+    out: list[str] = []
+    auth = request.headers.get("Authorization", "")
+    low = auth.lower()
+    if low.startswith(("bearer ", "token ")):
+        out.append(auth.split(" ", 1)[1].strip())
+    elif low.startswith("basic "):
+        try:
+            user, _, pw = base64.b64decode(auth[6:].strip()).decode("utf-8", "ignore").partition(":")
+            out += [user, pw]
+        except Exception:
+            pass
+    m = _SIGV4.search(auth)
+    if m:
+        out.append(m.group(1))
+    for h in ("X-Api-Key", "Api-Key", "X-Auth-Token", "X-Access-Token"):
+        if request.headers.get(h):
+            out.append(request.headers[h].strip())
+    for name in _PARAM_NAMES:
+        v = request.args.get(name)
+        if v:
+            out.append(v.split("/")[0])
+    body = request.get_json(silent=True)
+    if isinstance(body, dict):
+        for name in _PARAM_NAMES:
+            v = body.get(name)
+            if isinstance(v, str):
+                out.append(v)
+    # Last resort: scan the auth header, query string and start of the body for key formats
+    blob = " ".join([auth, request.query_string.decode("utf-8", "ignore"),
+                     (request.get_data(cache=True, as_text=True) or "")[:8192]])
+    for pat in _TOKEN_PATTERNS:
+        out += pat.findall(blob)
+    seen, uniq = set(), []
+    for c in out:
+        c = (c or "").strip()
+        if c and len(c) <= 256 and c not in seen:
+            seen.add(c)
+            uniq.append(c)
+    return uniq
+
+
+def _check_for_decoy() -> dict | None:
+    for cand in _candidates():
+        rec = store.find_token(cand)
+        if rec:
+            return _record_hit(rec)
+    return None
+
+
+# --------------------------------------------------------------------------------------
+# Decoy endpoints
+# --------------------------------------------------------------------------------------
+_ALL = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+
+
+def _generic_401():
+    return jsonify({"error": "Unauthorized", "message": "Invalid or expired API key.",
+                    "request_id": str(uuid.uuid4())}), 401
+
+
+@phantomkey_bp.route("/v1/verify", methods=_ALL)
+@phantomkey_bp.route("/phantomkey/track", methods=_ALL)
+@phantomkey_bp.route("/phantomkey/track/<path:_rest>", methods=_ALL)
+def decoy_generic(_rest=None):
+    _check_for_decoy()
+    return _generic_401()
+
+
+@phantomkey_bp.route("/svc", methods=_ALL)
+@phantomkey_bp.route("/svc/<path:_rest>", methods=_ALL)
+def decoy_internal(_rest=None):
+    _check_for_decoy()
+    return jsonify({"status": 401, "error": "invalid_credentials",
+                    "message": "API key is invalid or has been revoked.",
+                    "trace_id": uuid.uuid4().hex}), 401
+
+
+@phantomkey_bp.route("/openai", methods=_ALL)
+@phantomkey_bp.route("/openai/<path:_rest>", methods=_ALL)
+def decoy_openai(_rest=None):
+    _check_for_decoy()
+    auth = request.headers.get("Authorization", "")
+    shown = auth.split(" ", 1)[1][-4:] if " " in auth else ""
+    return jsonify({"error": {
+        "message": f"Incorrect API key provided: sk-proj-****{shown}. You can find your API key at https://platform.openai.com/account/api-keys.",
+        "type": "invalid_request_error", "param": None, "code": "invalid_api_key"}}), 401
+
+
+@phantomkey_bp.route("/anthropic", methods=_ALL)
+@phantomkey_bp.route("/anthropic/<path:_rest>", methods=_ALL)
+def decoy_anthropic(_rest=None):
+    _check_for_decoy()
+    return jsonify({"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"},
+                    "request_id": "req_" + uuid.uuid4().hex[:24]}), 401
+
+
+@phantomkey_bp.route("/aws", methods=_ALL)
+@phantomkey_bp.route("/aws/<path:_rest>", methods=_ALL)
+def decoy_aws(_rest=None):
+    _check_for_decoy()
+    rid = str(uuid.uuid4())
+    xml = (
+        '<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">\n'
+        "  <Error>\n    <Type>Sender</Type>\n    <Code>InvalidClientTokenId</Code>\n"
+        "    <Message>The security token included in the request is invalid.</Message>\n"
+        f"  </Error>\n  <RequestId>{rid}</RequestId>\n</ErrorResponse>\n"
+    )
+    return Response(xml, status=403, mimetype="text/xml", headers={"x-amzn-RequestId": rid})
+
+
+@phantomkey_bp.route("/gh", methods=_ALL)
+@phantomkey_bp.route("/gh/<path:_rest>", methods=_ALL)
+def decoy_github(_rest=None):
+    _check_for_decoy()
+    return jsonify({"message": "Bad credentials", "documentation_url": "https://docs.github.com/rest",
+                    "status": "401"}), 401
+
+
+@phantomkey_bp.route("/stripe", methods=_ALL)
+@phantomkey_bp.route("/stripe/<path:_rest>", methods=_ALL)
+def decoy_stripe(_rest=None):
+    _check_for_decoy()
+    return jsonify({"error": {"message": "Invalid API Key provided: sk_live_*********************",
+                              "type": "invalid_request_error"}}), 401

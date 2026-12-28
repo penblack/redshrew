@@ -10,6 +10,8 @@ from backend.routes.observer import observer_bp
 from backend.routes.status import status_bp
 
 app = Flask(__name__)
+# Decoy endpoints must answer with or without a trailing slash (AWS SDKs add one)
+app.url_map.strict_slashes = False
 
 # --- CORS (frontend allow-list) ---
 # Configure allowed origins via env var CORS_ALLOW_ORIGINS (comma-separated)
