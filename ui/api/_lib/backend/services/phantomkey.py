@@ -22,47 +22,41 @@ provider rejects it and RedShrew never sees the attempt.
 """
 from __future__ import annotations
 
-import secrets
-import string
-
-_UPPER_ALNUM = string.ascii_uppercase + string.digits
-_MIXED_ALNUM = string.ascii_letters + string.digits
-_B64URL = string.ascii_letters + string.digits + "-_"
-
-
-def _rand(charset: str, n: int) -> str:
-    return "".join(secrets.choice(charset) for _ in range(n))
-
-
 BAIT_TYPES: dict[str, dict] = {
     "openai": {
         "label": "OpenAI API key",
-        "path": "/api/openai/v1",
+        "prefix": "/api/openai",
+        "suffix": "/v1",
         "summary": "An AI key in a .env file. Stolen AI keys are resold and abused within hours.",
     },
     "anthropic": {
         "label": "Anthropic API key",
-        "path": "/api/anthropic",
+        "prefix": "/api/anthropic",
+        "suffix": "",
         "summary": "An AI key for agent and app configs, a favourite target for key thieves.",
     },
     "aws": {
         "label": "AWS access key",
-        "path": "/api/aws",
+        "prefix": "/api/aws",
+        "suffix": "",
         "summary": "A credentials profile whose endpoint points at RedShrew.",
     },
     "github": {
         "label": "GitHub token",
-        "path": "/api/gh",
+        "prefix": "/api/gh",
+        "suffix": "",
         "summary": "A personal access token for an enterprise-style GitHub API URL.",
     },
     "stripe": {
         "label": "Stripe secret key",
-        "path": "/api/stripe/v1",
+        "prefix": "/api/stripe",
+        "suffix": "/v1",
         "summary": "A live-looking payments key with its API base set in config.",
     },
     "internal": {
         "label": "Internal API key",
-        "path": "/api/svc/billing/v2",
+        "prefix": "/api/svc",
+        "suffix": "/billing/v2",
         "summary": "A key for a made-up internal service. Fits anywhere.",
     },
 }
@@ -79,28 +73,13 @@ def normalize_type(t) -> str | None:
     return t if t in BAIT_TYPES else None
 
 
-def generate_token(kind: str) -> dict:
-    """Return the decoy credential(s) for a bait type."""
-    if kind == "openai":
-        return {"token": "sk-proj-" + _rand(_B64URL, 48) + "T3BlbkFJ" + _rand(_B64URL, 48)}
-    if kind == "anthropic":
-        return {"token": "sk-ant-api03-" + _rand(_B64URL, 93) + "AA"}
-    if kind == "aws":
-        return {
-            "token": "AKIA" + _rand(_UPPER_ALNUM, 16),
-            "secret": _rand(_MIXED_ALNUM + "/+", 40),
-        }
-    if kind == "github":
-        return {"token": "ghp_" + _rand(_MIXED_ALNUM, 36)}
-    if kind == "stripe":
-        return {"token": "sk_live_51" + _rand(_MIXED_ALNUM, 96)}
-    return {"token": "api_live_" + _rand(_MIXED_ALNUM, 32)}
+def decoy_url(kind: str, base_url: str, tag: str) -> str:
+    t = BAIT_TYPES[kind]
+    return f"{base_url.rstrip('/')}{t['prefix']}/{tag}{t['suffix']}"
 
 
-def build_bait(kind: str, creds: dict, base_url: str, label: str = "") -> dict:
+def build_bait(kind: str, creds: dict, url: str, label: str = "") -> dict:
     """Ready-to-plant files plus where-to-plant steps for one decoy key."""
-    base = base_url.rstrip("/")
-    url = base + BAIT_TYPES[kind]["path"]
     tok = creds["token"]
     note = f"# {label}\n" if label else ""
 
@@ -116,7 +95,7 @@ def build_bait(kind: str, creds: dict, base_url: str, label: str = "") -> dict:
                 f"{note}# LLM gateway (prod)\n"
                 f"OPENAI_API_KEY={tok}\n"
                 f"OPENAI_BASE_URL={url}\n"
-                f"OPENAI_ORG_ID=org-{_rand(_MIXED_ALNUM, 24)}\n"
+                f"OPENAI_ORG_ID={creds.get('org', 'org-' + tok[-24:])}\n"
                 "LLM_MODEL=gpt-4.1\n"
             ),
         })

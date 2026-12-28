@@ -1,8 +1,9 @@
 """
 Storage for PhantomKey keys and alert events.
 
-Default: process memory. Keys and events are lost when the function restarts,
-and the UI says so. If REDIS_URL is set, the same data is kept in Redis
+Default: process memory, per copy of the API. Decoys themselves don't depend
+on it (see pk_crypto); it only holds the dashboard's alert history and a key
+list, which are best effort until a shared store is configured. If REDIS_URL is set, the same data is kept in Redis
 (JSON values) and survives restarts; nothing else needs to change.
 """
 from __future__ import annotations
@@ -20,7 +21,8 @@ MAX_KEYS_PER_OWNER = 100
 
 
 def owner_hash(owner_key: str) -> str:
-    return hashlib.sha256(owner_key.encode("utf-8")).hexdigest()
+    """Matches the owner id sealed into decoy tags (first 16 bytes of SHA-256)."""
+    return hashlib.sha256(owner_key.encode("utf-8")).digest()[:16].hex()
 
 
 class MemoryStore:

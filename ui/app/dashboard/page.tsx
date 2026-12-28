@@ -23,7 +23,6 @@ import {
 
 const API = "/api/phantomkey";
 const OWNER_STORAGE = "redshrew.phantomkey.owner";
-const KNOWN_STORAGE = "redshrew.phantomkey.known";
 
 type BaitFile = { name: string; language: string; content: string };
 type Bait = { decoy_url: string; files: BaitFile[]; plant: string[]; test_command: string };
@@ -36,8 +35,6 @@ type Key = {
   token_prefix: string;
   created_at: string | null;
   expires_at: number | null;
-  alerts: number;
-  last_alert_at: string | null;
   has_webhook: boolean;
   decoy_url: string;
   bait?: Bait;
@@ -75,6 +72,26 @@ const EXPIRY = [
   { label: "90 days", seconds: 90 * 86400 },
   { label: "1 year", seconds: 365 * 86400 },
 ];
+
+const keysStorage = (o: string) => `redshrew.phantomkey.keys.${o.slice(5, 17)}`;
+const eventsStorage = (o: string) => `redshrew.phantomkey.events.${o.slice(5, 17)}`;
+
+function readLocal<T>(key: string): T[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeLocal(key: string, value: unknown[]) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage full or blocked */
+  }
+}
 
 function timeAgo(ts: number) {
   const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
@@ -142,7 +159,7 @@ function BaitView({ k, onTest, testing }: { k: Key; onTest: () => void; testing:
             </button>
           </div>
         </div>
-        <pre className="max-h-72 overflow-auto px-4 py-4 font-mono text-[12.5px] leading-6 text-neutral-200">
+        <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all px-4 py-4 font-mono text-[12.5px] leading-6 text-neutral-200">
           <code>{file.content}</code>
         </pre>
       </div>
@@ -176,7 +193,7 @@ function BaitView({ k, onTest, testing }: { k: Key; onTest: () => void; testing:
           </button>
           <p className="mb-1.5 text-xs text-neutral-500">Or trip it for real, the way an attacker would:</p>
           <div className="flex items-start gap-2">
-            <pre className="flex-1 overflow-x-auto rounded-md bg-black px-3 py-2 font-mono text-[11.5px] text-neutral-300 border border-white/10">
+            <pre className="min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-black px-3 py-2 font-mono text-[11.5px] text-neutral-300 border border-white/10">
               {k.bait.test_command}
             </pre>
             <CopyButton text={k.bait.test_command} label="" />
@@ -203,12 +220,16 @@ export default function PhantomKeyDashboard() {
   const [creating, setCreating] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lostKeys, setLostKeys] = useState(0);
   const [showOwner, setShowOwner] = useState(false);
   const [ownerInput, setOwnerInput] = useState("");
 
   useEffect(() => {
-    setOwner(localStorage.getItem(OWNER_STORAGE));
+    const o = localStorage.getItem(OWNER_STORAGE);
+    setOwner(o);
+    if (o) {
+      setKeys(readLocal<Key>(keysStorage(o)));
+      setEvents(readLocal<AlertEvent>(eventsStorage(o)));
+    }
   }, []);
 
   const headers = useMemo(
@@ -216,39 +237,60 @@ export default function PhantomKeyDashboard() {
     [owner],
   );
 
+  // The key list and alert history live in this browser; the server is asked for anything new.
+  const mergeKeys = useCallback(
+    (incoming: Key[]) => {
+      if (!owner) return;
+      setKeys((prev) => {
+        const seen = new Set(prev.map((k) => k.tracking_id));
+        const merged = [...incoming.filter((k) => k.bait && !seen.has(k.tracking_id)), ...prev];
+        writeLocal(keysStorage(owner), merged);
+        return merged;
+      });
+    },
+    [owner],
+  );
+
+  const mergeEvents = useCallback(
+    (incoming: AlertEvent[]) => {
+      if (!owner || incoming.length === 0) return;
+      setEvents((prev) => {
+        const byId = new Map(prev.map((e) => [e.id, e]));
+        incoming.forEach((e) => byId.set(e.id, e));
+        const merged = [...byId.values()].sort((a, b) => b.ts - a.ts).slice(0, 300);
+        writeLocal(eventsStorage(owner), merged);
+        return merged;
+      });
+    },
+    [owner],
+  );
+
   const refreshKeys = useCallback(async () => {
     if (!owner) return;
     try {
       const r = await fetch(`${API}/keys?bait=1`, { headers });
-      if (!r.ok) return;
-      const data = await r.json();
-      const list: Key[] = data.keys || [];
-      setKeys(list);
-      const known: string[] = JSON.parse(localStorage.getItem(KNOWN_STORAGE) || "[]");
-      const live = new Set(list.map((k) => k.tracking_id));
-      const missing = known.filter((id) => !live.has(id));
-      setLostKeys(missing.length);
+      if (r.ok) mergeKeys((await r.json()).keys || []);
     } catch {
       /* offline; try again next tick */
     }
-  }, [owner, headers]);
+  }, [owner, headers, mergeKeys]);
 
   const refreshEvents = useCallback(async () => {
     if (!owner) return;
     try {
       const r = await fetch(`${API}/logs?limit=100`, { headers });
-      if (r.ok) setEvents((await r.json()).events || []);
+      if (r.ok) mergeEvents((await r.json()).events || []);
     } catch {
       /* ignore */
     }
-  }, [owner, headers]);
+  }, [owner, headers, mergeEvents]);
 
   useEffect(() => {
     refreshKeys();
     refreshEvents();
     if (!owner) return;
     const a = setInterval(refreshEvents, 5000);
-    const b = setInterval(refreshKeys, 15000);
+    const b = setInterval(refreshKeys, 30000);
     return () => {
       clearInterval(a);
       clearInterval(b);
@@ -269,14 +311,16 @@ export default function PhantomKeyDashboard() {
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.message || data.error || `Request failed (${r.status})`);
-      if (data.owner_key && data.owner_key !== owner) {
-        localStorage.setItem(OWNER_STORAGE, data.owner_key);
-        setOwner(data.owner_key);
-      }
-      const known: string[] = JSON.parse(localStorage.getItem(KNOWN_STORAGE) || "[]");
+      const o: string = data.owner_key || owner;
       const newKeys: Key[] = data.keys || [];
-      localStorage.setItem(KNOWN_STORAGE, JSON.stringify([...known, ...newKeys.map((k) => k.tracking_id)]));
-      setKeys((prev) => [...newKeys, ...prev]);
+      const list = [...newKeys, ...(o === owner ? keys : readLocal<Key>(keysStorage(o)))];
+      writeLocal(keysStorage(o), list);
+      if (o !== owner) {
+        localStorage.setItem(OWNER_STORAGE, o);
+        setOwner(o);
+        setEvents(readLocal<AlertEvent>(eventsStorage(o)));
+      }
+      setKeys(list);
       setSelected(newKeys[0]?.tracking_id ?? null);
       setLabel("");
     } catch (e) {
@@ -286,22 +330,38 @@ export default function PhantomKeyDashboard() {
     }
   }
 
-  async function sendTest(id: string) {
-    setTesting(id);
+  async function sendTest(k: Key) {
+    setTesting(k.tracking_id);
+    setError(null);
     try {
-      await fetch(`${API}/test/${id}`, { method: "POST", headers });
-      await Promise.all([refreshEvents(), refreshKeys()]);
+      const r = await fetch(`${API}/test`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(headers || {}) },
+        body: JSON.stringify({ decoy_url: k.decoy_url || k.bait?.decoy_url }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.message || data.error || `Test failed (${r.status})`);
+      mergeEvents([data.event]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setTesting(null);
     }
   }
 
-  async function retire(id: string) {
-    if (!confirm("Retire this decoy key? Anyone who uses it afterwards will no longer trigger an alert.")) return;
-    await fetch(`${API}/keys/${id}`, { method: "DELETE", headers });
-    const known: string[] = JSON.parse(localStorage.getItem(KNOWN_STORAGE) || "[]");
-    localStorage.setItem(KNOWN_STORAGE, JSON.stringify(known.filter((k) => k !== id)));
-    setKeys((prev) => prev.filter((k) => k.tracking_id !== id));
+  async function forget(id: string) {
+    if (
+      !confirm(
+        "Remove this tripwire from your list? If the bait is still planted, it keeps sending alerts (to your webhook too) until you delete it or it expires.",
+      )
+    )
+      return;
+    fetch(`${API}/keys/${id}`, { method: "DELETE", headers }).catch(() => undefined);
+    setKeys((prev) => {
+      const next = prev.filter((k) => k.tracking_id !== id);
+      if (owner) writeLocal(keysStorage(owner), next);
+      return next;
+    });
     if (selected === id) setSelected(null);
   }
 
@@ -312,17 +372,23 @@ export default function PhantomKeyDashboard() {
       return;
     }
     localStorage.setItem(OWNER_STORAGE, v);
-    localStorage.setItem(KNOWN_STORAGE, "[]");
     setOwner(v);
+    setKeys(readLocal<Key>(keysStorage(v)));
+    setEvents(readLocal<AlertEvent>(eventsStorage(v)));
     setOwnerInput("");
     setError(null);
   }
 
-  function clearLost() {
-    localStorage.setItem(KNOWN_STORAGE, JSON.stringify(keys.map((k) => k.tracking_id)));
-    setLostKeys(0);
-  }
+  const alertCount = useMemo(() => {
+    const m = new Map<string, number>();
+    events.forEach((e) => {
+      if (!e.test) m.set(e.tracking_id, (m.get(e.tracking_id) || 0) + 1);
+    });
+    return m;
+  }, [events]);
 
+  const now = Date.now() / 1000;
+  const activeKeys = keys.filter((k) => !k.expires_at || k.expires_at > now);
   const current = keys.find((k) => k.tracking_id === selected) || null;
   const realAlerts = events.filter((e) => !e.test).length;
 
@@ -336,12 +402,12 @@ export default function PhantomKeyDashboard() {
             <h1 className="text-3xl font-extrabold sm:text-4xl">Plant a tripwire</h1>
             <p className="mt-2 max-w-2xl text-neutral-400">
               Pick a bait, copy the file it gives you, and plant it where an intruder would look. If anyone uses the
-              key, you see it here within seconds.
+              key, you get an alert within seconds.
             </p>
           </div>
           <div className="flex gap-3 text-center">
             <div className="rounded-xl border border-white/10 bg-white/[0.02] px-5 py-3">
-              <div className="text-2xl font-bold">{keys.length}</div>
+              <div className="text-2xl font-bold">{activeKeys.length}</div>
               <div className="text-xs text-neutral-500">active tripwires</div>
             </div>
             <div className="rounded-xl border border-white/10 bg-white/[0.02] px-5 py-3">
@@ -354,26 +420,14 @@ export default function PhantomKeyDashboard() {
         <div className="mb-8 flex items-start gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-4 py-3 text-sm text-amber-100/90">
           <AlertTriangle size={17} className="mt-0.5 flex-shrink-0 text-amber-400" />
           <p>
-            Free beta. Keys and alerts are kept in memory, so a service restart can wipe them and planted keys would
-            stop alerting. If your tripwires disappear, create new bait and replace what you planted.
+            Free beta. Planted keys keep working, and webhook alerts go out, even after our servers restart. The alert
+            list on this page is less reliable: the server keeps it in memory, so it can miss an alert or lose its
+            history on a restart. Your tripwires and the alerts you&apos;ve seen are saved in this browser.{" "}
+            <strong className="font-semibold text-amber-100">Set a webhook so you hear about every hit.</strong>
           </p>
         </div>
 
-        {lostKeys > 0 && (
-          <div className="mb-8 flex flex-wrap items-center gap-3 rounded-xl border border-red-500/40 bg-red-500/[0.08] px-4 py-3 text-sm text-red-100">
-            <AlertTriangle size={17} className="flex-shrink-0 text-red-400" />
-            <p className="flex-1">
-              {lostKeys} key{lostKeys > 1 ? "s" : ""} you created from this browser no longer exist on the server,
-              most likely after a restart. Anything you planted with {lostKeys > 1 ? "them" : "it"} won&apos;t alert.
-              Create new bait to replace {lostKeys > 1 ? "them" : "it"}.
-            </p>
-            <button onClick={clearLost} className="rounded-md border border-red-400/40 px-3 py-1 text-xs hover:bg-red-500/20">
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        <div className="grid gap-8 lg:grid-cols-[1.05fr_1fr]">
+        <div className="grid gap-8 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
           {/* Create */}
           <section className="rounded-2xl border border-white/10 bg-white/[0.02] p-6">
             <h2 className="mb-1 text-lg font-semibold">1. Choose your bait</h2>
@@ -401,7 +455,7 @@ export default function PhantomKeyDashboard() {
             <input
               value={label}
               onChange={(e) => setLabel(e.target.value)}
-              maxLength={80}
+              maxLength={60}
               placeholder="e.g. old-billing repo .env"
               className="mb-4 w-full rounded-lg border border-white/10 bg-black px-3 py-2 text-sm placeholder:text-neutral-600 focus:border-red-500/60 focus:outline-none"
             />
@@ -469,16 +523,16 @@ export default function PhantomKeyDashboard() {
           </section>
 
           {/* Result / selected */}
-          <section className="rounded-2xl border border-white/10 bg-white/[0.02] p-6">
+          <section className="min-w-0 rounded-2xl border border-white/10 bg-white/[0.02] p-6">
             <h2 className="mb-1 text-lg font-semibold">2. Plant it</h2>
             {current ? (
               <>
-                <p className="mb-5 text-sm text-neutral-500">
+                <p className="mb-5 break-all text-sm text-neutral-500">
                   {current.type_label}
                   {current.label ? ` · ${current.label}` : ""} · decoy URL{" "}
                   <span className="font-mono text-neutral-400">{current.decoy_url}</span>
                 </p>
-                <BaitView k={current} onTest={() => sendTest(current.tracking_id)} testing={testing === current.tracking_id} />
+                <BaitView k={current} onTest={() => sendTest(current)} testing={testing === current.tracking_id} />
               </>
             ) : (
               <div className="flex h-[85%] min-h-56 flex-col items-center justify-center rounded-xl border border-dashed border-white/10 p-8 text-center">
@@ -579,10 +633,12 @@ export default function PhantomKeyDashboard() {
                       </td>
                       <td className="py-2.5 pr-4 text-neutral-300">{k.label || <span className="text-neutral-600">no note</span>}</td>
                       <td className="py-2.5 pr-4">
-                        <span className={k.alerts ? "font-semibold text-red-400" : "text-neutral-400"}>{k.alerts}</span>
+                        <span className={alertCount.get(k.tracking_id) ? "font-semibold text-red-400" : "text-neutral-400"}>
+                          {alertCount.get(k.tracking_id) || 0}
+                        </span>
                       </td>
                       <td className="py-2.5 pr-4 text-neutral-400">
-                        {k.expires_at ? new Date(k.expires_at * 1000).toLocaleDateString() : "never"}
+                        {k.expires_at ? (k.expires_at > now ? new Date(k.expires_at * 1000).toLocaleDateString() : "expired") : "never"}
                       </td>
                       <td className="py-2.5 text-right whitespace-nowrap">
                         <button
@@ -592,15 +648,16 @@ export default function PhantomKeyDashboard() {
                           Show bait
                         </button>
                         <button
-                          onClick={() => sendTest(k.tracking_id)}
+                          onClick={() => sendTest(k)}
                           className="mr-2 rounded-md border border-white/10 px-2.5 py-1 text-xs hover:border-white/30"
                         >
                           Test
                         </button>
                         <button
-                          onClick={() => retire(k.tracking_id)}
+                          onClick={() => forget(k.tracking_id)}
                           className="rounded-md border border-white/10 p-1 text-neutral-400 hover:border-red-500/50 hover:text-red-400"
-                          aria-label="Retire key"
+                          aria-label="Remove from list"
+                          title="Remove from list"
                         >
                           <Trash2 size={14} />
                         </button>
@@ -617,8 +674,9 @@ export default function PhantomKeyDashboard() {
         <section className="mt-8 rounded-2xl border border-white/10 bg-white/[0.02] p-6">
           <h2 className="mb-1 text-lg font-semibold">Your private view key</h2>
           <p className="mb-4 max-w-3xl text-sm text-neutral-500">
-            There are no accounts. This key, saved in this browser, is what lets you see your tripwires and alerts.
-            Save it somewhere safe to check alerts from another device, or to use the API.
+            There are no accounts. This key, saved in this browser, lets you see your alerts and send test alerts.
+            Save it somewhere safe to use the API. Your list of tripwires is saved in this browser only, so keep a copy
+            of any bait you plant.
           </p>
           {owner ? (
             <div className="mb-4 flex flex-wrap items-center gap-2">

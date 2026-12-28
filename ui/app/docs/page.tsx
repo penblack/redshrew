@@ -58,7 +58,7 @@ const webhookExample = `{
   "city": "Amsterdam",
   "user_agent": "OpenAI/Python 1.x",
   "method": "GET",
-  "path": "/api/openai/v1/models"
+  "path": "/api/openai/…/v1/models"
 }`;
 
 function H2({ id, children }: { id: string; children: React.ReactNode }) {
@@ -166,20 +166,25 @@ export default function DocsPage() {
           <H2 id="view-key">Your view key</H2>
           <p className="text-neutral-300">
             There are no accounts. When you first create bait you get a private view key (it starts with{" "}
-            <code>rsow_</code>), saved in your browser. Only that key can list your tripwires or read their alerts, so
-            visitor details are never public. Copy it from the dashboard to check alerts on another device or to use
-            the API. If you lose it, create new bait.
+            <code>rsow_</code>), saved in your browser. Only that key can read your alerts or send test alerts, so
+            visitor details are never public. Copy it from the dashboard to use the API. If you lose it, your planted
+            keys still alert your webhook, but you can no longer read their history on the dashboard.
           </p>
 
           <H2 id="limits">Limits</H2>
           <ul className="space-y-2 text-neutral-300 list-disc pl-5">
             <li>
-              <strong>Beta storage:</strong> keys and alerts are kept in memory. A service restart can wipe them, and
-              planted keys would then stop alerting. The dashboard tells you when keys you created have disappeared.
+              <strong>Alert history:</strong> planted keys and webhooks keep working through server restarts, because
+              each decoy URL carries its own sealed settings. The alert list on the dashboard is kept in server memory
+              during the beta and can miss an alert, so set a webhook. Your list of tripwires is saved in your browser.
             </li>
             <li>
               <strong>Recognisable domain:</strong> decoy URLs point at redshrew.com by default. A careful attacker could
               notice. If you run a reverse proxy on your own domain, you can set it as the decoy base URL.
+            </li>
+            <li>
+              <strong>No real off switch yet:</strong> removing a tripwire from your list doesn&apos;t stop it. Delete
+              the planted bait, or let it expire.
             </li>
             <li>
               <strong>Real providers:</strong> keys used directly against the real service (AWS, OpenAI, GitHub and so

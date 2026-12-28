@@ -52,9 +52,9 @@ const endpoints = [
   { method: "POST", path: "/api/phantomkey/start", auth: "optional", what: "Create up to 6 decoy keys. Body: types (openai, anthropic, aws, github, stripe, internal), label, webhook_url, ttl_seconds (1 hour to 1 year, default 90 days), decoy_base_url. Send an existing owner key to add to your set. Returns owner_key and, per key, the token and its bait (files, where-to-plant steps, decoy_url, test_command)." },
   { method: "GET", path: "/api/phantomkey/keys", auth: "owner", what: "Your active keys with alert counts. Add ?bait=1 to include the bait files again." },
   { method: "GET", path: "/api/phantomkey/logs", auth: "owner", what: "Your most recent alerts (up to 300), newest first. Each has time, IP, country, city, user agent, method, path, test flag and webhook status." },
-  { method: "POST", path: "/api/phantomkey/test/{tracking_id}", auth: "owner", what: "Record a test alert and send it to the key's webhook." },
-  { method: "GET", path: "/api/phantomkey/status/{tracking_id}", auth: "owner", what: "One key's details." },
-  { method: "DELETE", path: "/api/phantomkey/keys/{tracking_id}", auth: "owner", what: "Retire a key. Later uses no longer alert." },
+  { method: "POST", path: "/api/phantomkey/test", auth: "owner", what: "Send yourself a test alert. Body: {\"decoy_url\": \"…\"} from the key's bait. Records it and sends it to the key's webhook. Returns the event." },
+  { method: "GET", path: "/api/phantomkey/keys", auth: "owner", what: "Keys this copy of the service remembers (best effort during the beta; keep your own copy of the bait). Add ?bait=1 for the files." },
+  { method: "DELETE", path: "/api/phantomkey/keys/{tracking_id}", auth: "owner", what: "Remove a key from that list. It does not stop alerts: delete the planted bait to do that." },
 ];
 
 const decoys = [
@@ -125,8 +125,8 @@ export default function PlatformsPage() {
         </div>
 
         <p className="text-sm text-neutral-500">
-          Limits: 6 keys per request, 100 active keys per owner key, 30 new keys per 10 minutes per IP. Beta storage is in
-          memory and can reset when the service restarts.
+          Limits: 6 keys per request, 100 active keys per owner key, 30 new keys per 10 minutes per IP. Decoys and webhooks work
+          across restarts; the alert history behind /logs is kept in memory during the beta and is best effort.
         </p>
       </section>
       <Footer />
