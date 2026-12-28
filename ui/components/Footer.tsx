@@ -44,7 +44,7 @@ export default function Footer() {
         <div className="flex items-center gap-3">
           <span className="text-xs italic text-neutral-500">Deception is Defense.</span>
           <a
-            href="https://github.com/redshrew"
+            href="https://github.com/penblack/redshrew"
             target="_blank"
             rel="noopener noreferrer"
             className="ml-2"
