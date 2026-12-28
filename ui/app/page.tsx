@@ -23,7 +23,7 @@ const steps = [
   {
     icon: KeyRound,
     title: "Generate a decoy",
-    body: "Pick a format: AWS, GitHub, Stripe or SSH. PhantomKey returns a key that matches the real format character for character.",
+    body: "Pick a format: AWS, GitHub, Stripe or a generic internal API key. Each one matches the real format character for character.",
   },
   {
     icon: FileCode2,

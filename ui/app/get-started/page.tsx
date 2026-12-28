@@ -12,7 +12,7 @@ const steps = [
     body: (
       <>
         Open the <Link href="/dashboard" className="text-red-300 underline underline-offset-4 hover:text-red-200">PhantomKey dashboard</Link>,
-        pick a format (AWS, GitHub, Stripe or SSH), and add an optional webhook URL for alerts.
+        pick a format (AWS, GitHub, Stripe or a generic internal API key), and add an optional webhook URL for alerts.
       </>
     ),
   },

@@ -41,7 +41,7 @@ console.log(generated);`,
 ];
 
 const endpoints = [
-  { method: "POST", path: "/api/phantomkey/start", what: "Create decoy keys. Body: fake_skeletons (aws, github, stripe, ssh), ttl_seconds, max_uses, webhook_url." },
+  { method: "POST", path: "/api/phantomkey/start", what: "Create decoy keys. Body: fake_skeletons (aws, github, stripe, or ssh for a generic internal API key), ttl_seconds, max_uses, webhook_url." },
   { method: "GET", path: "/api/phantomkey/status/{tracking_id}", what: "Use count and expiry for one key." },
   { method: "ANY", path: "/api/v1/verify", what: "The decoy endpoint. Any key sent here as a Bearer token or api_key is logged and answered with a 401." },
 ];

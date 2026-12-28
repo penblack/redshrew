@@ -241,9 +241,9 @@ const timeSeries = useMemo(() => {
         <div className="mx-auto max-w-7xl px-4 py-4 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="h-8 w-8 rounded-lg bg-red-700" />
-            <div className="font-bold tracking-tight">RedShrew • PhantomKey</div>
+            <div className="font-bold tracking-tight">PhantomKey dashboard</div>
           </div>
-          <div className="text-sm text-neutral-400">MVP Dashboard (Wireframe)</div>
+          <div className="text-sm text-neutral-400">Free beta. Keys reset when the service restarts.</div>
         </div>
       </header>
 
@@ -386,7 +386,7 @@ const timeSeries = useMemo(() => {
             </button>
 
             <p className="text-xs text-neutral-500 mt-1">
-              Uses <span className="font-mono">POST {API_BASE}/phantomkey/start</span>. Returned bits show below.
+              Uses <span className="font-mono">POST {API_BASE}/phantomkey/start</span>. New keys appear on the right.
             </p>
           </form>
         </section>
@@ -395,7 +395,7 @@ const timeSeries = useMemo(() => {
         <section className="col-span-12 xl:col-span-8 p-4 rounded-2xl border border-red-900/40 bg-neutral-900/60 shadow">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-sm font-semibold text-neutral-300">Keys Created (this session)</h3>
-            <span className="text-xs text-neutral-500">(Connect to /phantomkey/all later)</span>
+            <span className="text-xs text-neutral-500">Copy a key and plant it with its decoy endpoint</span>
           </div>
           <div className="overflow-auto rounded-xl border border-neutral-800">
             <table className="min-w-full text-sm">
@@ -438,7 +438,7 @@ const timeSeries = useMemo(() => {
         <section className="col-span-12 p-4 rounded-2xl border border-red-900/40 bg-neutral-900/60 shadow">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-sm font-semibold text-neutral-300">Live Activity Feed</h3>
-            <span className="text-xs text-neutral-500">Polls /phantomkey/logs every 10s (add SSE later)</span>
+            <span className="text-xs text-neutral-500">Refreshes every 10 seconds</span>
           </div>
           <div className="overflow-auto rounded-xl border border-neutral-800">
             <table className="min-w-full text-sm">

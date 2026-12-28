@@ -30,7 +30,7 @@ export default function AlertPreview() {
 REDIS_URL=redis://cache:6379
 `}<span className="text-neutral-500"># legacy billing service</span>{`
 `}<span className="rounded bg-red-500/10 px-1 text-red-300">BILLING_API_URL=https://www.redshrew.com/api/v1/verify</span>{`
-`}<span className="rounded bg-red-500/10 px-1 text-red-300">BILLING_API_KEY=pk_live_4f9Tq…redacted…Lw2b</span>{`
+`}<span className="rounded bg-red-500/10 px-1 text-red-300">BILLING_API_KEY=sk_live_4f9Tq…redacted…Lw2b</span>{`
 SENTRY_DSN=`}<span className="text-neutral-500">…</span>
         </pre>
         <p className="px-4 pb-4 text-xs text-neutral-500">
@@ -56,7 +56,7 @@ SENTRY_DSN=`}<span className="text-neutral-500">…</span>
         </div>
         <dl className="grid grid-cols-[7.5rem_1fr] gap-y-2.5 px-4 py-4 text-[13px]">
           <dt className="text-neutral-500">Key</dt>
-          <dd className="font-mono text-neutral-200">pk_live_•••• (stripe format)</dd>
+          <dd className="font-mono text-neutral-200">sk_live_•••• (Stripe format)</dd>
           <dt className="text-neutral-500">Endpoint</dt>
           <dd className="font-mono text-neutral-200">POST /api/v1/verify</dd>
           <dt className="text-neutral-500">Source IP</dt>
