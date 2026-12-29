@@ -9,6 +9,17 @@ const isDev = process.env.NODE_ENV === "development";
 const nextConfig: NextConfig = {
   // Decoy API endpoints are called by SDKs that add trailing slashes; never redirect them.
   skipTrailingSlashRedirect: true,
+  async headers() {
+    return [
+      // api.redshrew.com now points at this project too; keep it, the API and demo consoles out of search.
+      { source: "/:path*", has: [{ type: "host", value: "api.redshrew.com" }], headers: [{ key: "X-Robots-Tag", value: "noindex" }] },
+      { source: "/api/:path*", headers: [{ key: "X-Robots-Tag", value: "noindex" }] },
+      ...["/suite", "/demo-hub", "/hp-demo", "/easter-egg", "/solutions"].map((source) => ({
+        source,
+        headers: [{ key: "X-Robots-Tag", value: "noindex" }],
+      })),
+    ];
+  },
   async rewrites() {
     return [
       {
