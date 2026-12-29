@@ -167,16 +167,17 @@ export default function DocsPage() {
           <p className="text-neutral-300">
             There are no accounts. When you first create bait you get a private view key (it starts with{" "}
             <code>rsow_</code>), saved in your browser. Only that key can read your alerts or send test alerts, so
-            visitor details are never public. Copy it from the dashboard to use the API. If you lose it, your planted
-            keys still alert your webhook, but you can no longer read their history on the dashboard.
+            visitor details are never public. Copy it from the dashboard to check alerts on another device or to use
+            the API. If you lose it, your planted keys still alert your webhook, but you can no longer read their
+            history on the dashboard.
           </p>
 
           <H2 id="limits">Limits</H2>
           <ul className="space-y-2 text-neutral-300 list-disc pl-5">
             <li>
-              <strong>Alert history:</strong> planted keys and webhooks keep working through server restarts, because
-              each decoy URL carries its own sealed settings. The alert list on the dashboard is kept in server memory
-              during the beta and can miss an alert, so set a webhook. Your list of tripwires is saved in your browser.
+              <strong>Reliability:</strong> planted keys, webhooks and your alert history survive server restarts.
+              The dashboard checks for new alerts every five seconds, so a webhook is still the fastest way to hear
+              about a hit. Alert history keeps your newest 300 alerts.
             </li>
             <li>
               <strong>Recognisable domain:</strong> decoy URLs point at redshrew.com by default. A careful attacker could

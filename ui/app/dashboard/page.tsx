@@ -420,10 +420,9 @@ export default function PhantomKeyDashboard() {
         <div className="mb-8 flex items-start gap-3 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] px-4 py-3 text-sm text-amber-100/90">
           <AlertTriangle size={17} className="mt-0.5 flex-shrink-0 text-amber-400" />
           <p>
-            Free beta. Planted keys keep working, and webhook alerts go out, even after our servers restart. The alert
-            list on this page is less reliable: the server keeps it in memory, so it can miss an alert or lose its
-            history on a restart. Your tripwires and the alerts you&apos;ve seen are saved in this browser.{" "}
-            <strong className="font-semibold text-amber-100">Set a webhook so you hear about every hit.</strong>
+            Free beta. Planted keys, webhook alerts and your alert history all survive our servers restarting. Use
+            your view key to see the same tripwires and alerts from another browser.{" "}
+            <strong className="font-semibold text-amber-100">Set a webhook to hear about hits the moment they happen.</strong>
           </p>
         </div>
 
@@ -674,9 +673,8 @@ export default function PhantomKeyDashboard() {
         <section className="mt-8 rounded-2xl border border-white/10 bg-white/[0.02] p-6">
           <h2 className="mb-1 text-lg font-semibold">Your private view key</h2>
           <p className="mb-4 max-w-3xl text-sm text-neutral-500">
-            There are no accounts. This key, saved in this browser, lets you see your alerts and send test alerts.
-            Save it somewhere safe to use the API. Your list of tripwires is saved in this browser only, so keep a copy
-            of any bait you plant.
+            There are no accounts. This key, saved in this browser, lets you see your tripwires and alerts and send test
+            alerts. Save it somewhere safe to check from another device or to use the API.
           </p>
           {owner ? (
             <div className="mb-4 flex flex-wrap items-center gap-2">

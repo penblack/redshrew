@@ -194,3 +194,43 @@ def test_custom_decoy_base_url(client):
     assert k["bait"]["decoy_url"].startswith("https://billing-gw.example.com/api/svc/")
     assert client.post("/api/phantomkey/start", json={"types": ["internal"],
                        "decoy_base_url": "http://x.example.com"}).status_code == 400
+
+
+def test_shared_history_survives_a_fresh_copy(client, monkeypatch):
+    """With shared storage set up, keys and alerts outlive any one copy of the API."""
+    from backend.services import pk_db
+    db = {"keys": {}, "events": {}}
+    monkeypatch.setattr(pk_db, "enabled", lambda: True)
+    monkeypatch.setattr(pk_db, "save_key", lambda o, t, u, c, e: db["keys"].setdefault(o, {}).update(
+        {t: {"tracking_id": t, "decoy_url": u, "created_at": c, "expires_at": e}}) or True)
+    monkeypatch.setattr(pk_db, "owner_keys", lambda o: list(db["keys"].get(o, {}).values()))
+    monkeypatch.setattr(pk_db, "delete_key", lambda o, t: db["keys"].get(o, {}).pop(t, None) or True)
+    monkeypatch.setattr(pk_db, "add_event", lambda o, e: db["events"].setdefault(o, []).insert(0, e) or True)
+    monkeypatch.setattr(pk_db, "owner_events", lambda o, n=100: db["events"].get(o, [])[:n])
+
+    data = make(client, ["github"])
+    k = data["keys"][0]
+    assert "survive restarts" in data["note"]
+    fresh_copy()
+    client.get(path_of(k, "/user"), headers={"Authorization": f"token {k['token']}"})
+    fresh_copy()  # the alert landed on a copy that is now gone
+    logs = client.get("/api/phantomkey/logs", headers=owner(data)).get_json()
+    assert logs["count"] == 1 and logs["shared_history"] is True
+    keys = client.get("/api/phantomkey/keys?bait=1", headers=owner(data)).get_json()["keys"]
+    assert [x["tracking_id"] for x in keys] == [k["tracking_id"]]
+    assert keys[0]["bait"] == k["bait"]
+    client.delete(f"/api/phantomkey/keys/{k['tracking_id']}", headers=owner(data))
+    assert client.get("/api/phantomkey/keys", headers=owner(data)).get_json()["keys"] == []
+
+
+def test_database_down_falls_back_to_memory(client, monkeypatch):
+    from backend.services import pk_db
+    monkeypatch.setattr(pk_db, "URL", "https://127.0.0.1:9")
+    monkeypatch.setattr(pk_db, "KEY", "x")
+    monkeypatch.setattr(pk_db, "TOKEN", "y")
+    monkeypatch.setattr(pk_db, "TIMEOUT", 0.5)
+    data = make(client, ["openai"])
+    k = data["keys"][0]
+    client.get(path_of(k, "/models"), headers={"Authorization": f"Bearer {k['token']}"})
+    logs = client.get("/api/phantomkey/logs", headers=owner(data)).get_json()
+    assert logs["count"] == 1 and logs["shared_history"] is False

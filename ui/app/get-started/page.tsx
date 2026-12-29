@@ -63,8 +63,8 @@ export default function GetStartedPage() {
         </ol>
 
         <div className="rounded-xl border border-red-500/20 bg-red-500/[0.05] p-5 text-sm text-neutral-300 mb-12">
-          Planted keys and webhook alerts keep working through server restarts. During the beta the dashboard&apos;s
-          alert history can miss an alert, so set a webhook, and use PhantomKey alongside your other monitoring.
+          PhantomKey is a free beta. Set a webhook to hear about hits the moment they happen, and use PhantomKey
+          alongside your other monitoring.
         </div>
 
         <div className="flex flex-wrap gap-4">

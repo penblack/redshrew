@@ -32,6 +32,7 @@ from urllib.parse import unquote, urlparse
 
 from flask import Blueprint, Response, jsonify, request
 
+from backend.services import pk_db
 from backend.services.notify import WebhookError, send_alert, validate_webhook_url
 from backend.services.phantomkey import BAIT_TYPES, build_bait, decoy_url, mask, normalize_type
 from backend.services.pk_crypto import derive_creds, open_tag, owner16, seal, token_matches
@@ -44,10 +45,11 @@ DEFAULT_TTL = 90 * 24 * 3600
 MAX_TTL = 365 * 24 * 3600
 MAX_PER_REQUEST = 6
 
-HISTORY_NOTE = (
-    "Decoys keep working across restarts and send webhooks reliably. The alert history on the "
-    "dashboard is kept in memory during the beta and may miss alerts, so set a webhook."
-)
+def _history_note() -> str:
+    if pk_db.enabled():
+        return "Decoys, webhooks and your alert history all survive restarts."
+    return ("Decoys keep working across restarts and send webhooks reliably. The alert history on the "
+            "dashboard is kept in memory and may miss alerts, so set a webhook.")
 
 
 def _now() -> int:
@@ -203,7 +205,7 @@ def create_keys():
 
     owner_key = _owner_key_from_request() or ("rsow_" + secrets.token_urlsafe(24))
     oh = owner_hash(owner_key)
-    if len(store.owner_keys(oh)) + len(types) > MAX_KEYS_PER_OWNER:
+    if len(_owner_records(oh)) + len(types) > MAX_KEYS_PER_OWNER:
         return jsonify({"error": f"limit of {MAX_KEYS_PER_OWNER} active keys per owner key"}), 400
     if _rate_limited(len(types)):
         return jsonify({"error": "too many keys created from this address; try again in a few minutes"}), 429
@@ -225,6 +227,7 @@ def create_keys():
         cfg = open_tag(tag)
         rec = _record_from_cfg(cfg, url)
         store.save_key(rec)
+        pk_db.save_key(oh, rec["tracking_id"], url, rec["created_at"], rec["expires_at"])
         keys.append(_public_key(rec, include_bait=True))
 
     return jsonify({
@@ -236,7 +239,7 @@ def create_keys():
              "created_at": k["created_at"], "expires_at": k["expires_at"], "used": 0}
             for k in keys
         ],
-        "note": HISTORY_NOTE,
+        "note": _history_note(),
     }), 201
 
 
@@ -248,8 +251,8 @@ def list_keys():
     _, oh, err = _require_owner()
     if err:
         return err
-    keys = sorted(store.owner_keys(oh), key=lambda r: r.get("created_at", 0), reverse=True)
-    return jsonify({"keys": [_public_key(r, request.args.get("bait") == "1") for r in keys], "note": HISTORY_NOTE})
+    keys = sorted(_owner_records(oh), key=lambda r: r.get("created_at", 0), reverse=True)
+    return jsonify({"keys": [_public_key(r, request.args.get("bait") == "1") for r in keys], "note": _history_note()})
 
 
 @phantomkey_bp.route("/phantomkey/keys/<tracking_id>", methods=["DELETE"])
@@ -260,6 +263,7 @@ def forget_key(tracking_id):
     rec = store.get_key(tracking_id)
     if rec and rec.get("owner") == oh:
         store.delete_key(tracking_id)
+    pk_db.delete_key(oh, tracking_id)
     return jsonify({"status": "forgotten", "tracking_id": tracking_id,
                     "message": "Removed from your list. To stop alerts for good, delete the planted bait."})
 
@@ -273,8 +277,13 @@ def owner_logs():
         limit = max(1, min(int(request.args.get("limit", 100)), 300))
     except ValueError:
         limit = 100
-    events = store.owner_events(oh, limit)
-    return jsonify({"events": events, "count": len(events)})
+    by_id = {e["id"]: e for e in store.owner_events(oh, limit)}
+    shared = pk_db.owner_events(oh, limit)
+    for e in shared or []:
+        if isinstance(e, dict) and e.get("id"):
+            by_id[e["id"]] = e
+    events = sorted(by_id.values(), key=lambda e: e.get("ts", 0), reverse=True)[:limit]
+    return jsonify({"events": events, "count": len(events), "shared_history": shared is not None})
 
 
 @phantomkey_bp.route("/phantomkey/test", methods=["POST"])
@@ -297,6 +306,18 @@ def test_alert(tracking_id=None):
     if rec is None:
         return jsonify({"error": "not found", "message": "Send the key's decoy_url with your owner key."}), 404
     return jsonify({"status": "ok", "event": _record_hit(rec, test=True)})
+
+
+def _owner_records(oh: str) -> list[dict]:
+    """Keys this copy remembers, plus the owner's keys in shared storage."""
+    recs = {r["tracking_id"]: r for r in store.owner_keys(oh)}
+    for row in pk_db.owner_keys(oh) or []:
+        if not isinstance(row, dict) or row.get("tracking_id") in recs:
+            continue
+        cfg = _cfg_from_url(row.get("decoy_url") or "")
+        if cfg and cfg["owner"] == oh and cfg["expires_at"] > _now():
+            recs[cfg["tracking_id"]] = _record_from_cfg(cfg, row["decoy_url"])
+    return list(recs.values())
 
 
 def _cfg_from_url(url: str) -> dict | None:
@@ -342,6 +363,7 @@ def _record_hit(rec: dict, test: bool = False) -> dict:
     if rec.get("webhook_url"):
         evt["webhook"] = send_alert(rec["webhook_url"], evt)
     store.add_event(rec["owner"], evt)
+    pk_db.add_event(rec["owner"], evt)
     print(f"[PHANTOMKEY] {'test ' if test else ''}hit on {evt['token_prefix']} "
           f"(tracking_id={rec['tracking_id']}, ip={evt['ip']}, webhook={evt['webhook']})")
     return evt

@@ -244,9 +244,8 @@ export default function Home() {
               <p className="text-sm text-neutral-400">In development</p>
             </div>
             <p className="md:col-span-3 text-xs text-neutral-500 leading-relaxed">
-              RedShrew is an early, independent project. Planted keys and webhook alerts survive
-              restarts; the dashboard&apos;s alert history is best effort during the beta. Treat PhantomKey as an extra
-              tripwire, not your only alarm.
+              RedShrew is an early, independent project. Treat PhantomKey as an extra tripwire
+              alongside your other monitoring, not your only alarm.
             </p>
           </div>
         </div>
